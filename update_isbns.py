@@ -70,9 +70,34 @@ SEARCH_KEYWORDS = ("이지스퍼블리싱", "이지스퍼블리싱 된다", "이
 EMPTY_STREAK_LIMIT = 5
 
 
-def crawl_kyobo_isbns(max_pages: int = 40) -> set:
-    """교보 검색을 검색어별로 페이징하며 이지스퍼블리싱 prefix ISBN을 수집."""
-    found: set = set()
+def parse_search_pubdate(html: str, isbn: str) -> str | None:
+    """교보 검색 결과 HTML에서 해당 ISBN 항목의 출판일(<span class="date">)을 뽑는다.
+
+    상세 페이지(product.kyobobook.co.kr)는 GitHub Actions에서 막혀 출판일을 못 읽는 일이
+    잦다(2026-06 이후 자동 발견이 멈춘 원인). 검색 페이지는 잘 열리므로 여기서 먼저 읽는다.
+    """
+    start = html.find(f'data-bid="{isbn}"')
+    if start < 0:
+        return None
+    end = len(html)
+    for m in re.finditer(r'data-bid="(97[89]\d{10})"', html[start:]):
+        if m.group(1) != isbn:
+            end = start + m.start()
+            break
+    dm = re.search(r'class="date">\s*(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일',
+                   html[start:end])
+    if not dm:
+        return None
+    y, mo, d = dm.groups()
+    return f"{y}-{int(mo):02d}-{int(d):02d}"
+
+
+def crawl_kyobo_isbns(max_pages: int = 40) -> dict:
+    """교보 검색을 검색어별로 페이징하며 이지스퍼블리싱 prefix ISBN을 수집.
+
+    반환: {isbn: 검색 결과에 보인 출판일 또는 None}
+    """
+    found: dict = {}
     for kw in SEARCH_KEYWORDS:
         kw_found: set = set()
         empty_streak = 0
@@ -92,6 +117,9 @@ def crawl_kyobo_isbns(max_pages: int = 40) -> set:
             bids = {b for b in re.findall(r'data-bid="(97[89]\d{10})"', r.text)
                     if b.startswith(EASYS_PREFIXES)}
             kw_found |= bids
+            for b in bids:
+                if not found.get(b):
+                    found[b] = parse_search_pubdate(r.text, b)
             if not bids:
                 empty_streak += 1
                 if empty_streak >= EMPTY_STREAK_LIMIT:
@@ -100,7 +128,8 @@ def crawl_kyobo_isbns(max_pages: int = 40) -> set:
                 empty_streak = 0
             time.sleep(0.4)
         print(f"  [{kw}] {pages_ok}페이지 확인 → 이지스 ISBN {len(kw_found)}개")
-        found |= kw_found
+        for b in kw_found:
+            found.setdefault(b, None)
     if not found:
         print("[경고] 교보 검색에서 이지스퍼블리싱 책을 하나도 못 찾았습니다. "
               "교보 화면 구조가 바뀌었거나 접속이 막혔을 수 있습니다.")
@@ -127,9 +156,21 @@ def kyobo_pid(isbn: str, cache: dict) -> str | None:
 
 
 def kyobo_pubdate(isbn: str, cache: dict) -> str | None:
-    """교보 상세에서 출판일(YYYY-MM-DD). 실패 시 None."""
+    """출판일(YYYY-MM-DD). ISBN 검색 결과 → 상세 페이지 순으로 시도. 실패 시 None."""
+    try:
+        sr = requests.get(
+            f"https://search.kyobobook.co.kr/search?keyword={isbn}&gbCode=TOT&target=total",
+            headers=HEADERS, timeout=20,
+        )
+        pub = parse_search_pubdate(sr.text, isbn)
+        if pub:
+            return pub
+    except Exception as e:
+        print(f"    [검색 출판일 오류] {isbn}: {e}")
+
     pid = kyobo_pid(isbn, cache)
     if not pid:
+        print(f"    [출판일 실패] {isbn}: 교보 상품 ID를 못 찾음")
         return None
     try:
         pr = requests.get(f"https://product.kyobobook.co.kr/detail/{pid}",
@@ -138,6 +179,8 @@ def kyobo_pubdate(isbn: str, cache: dict) -> str | None:
         if dm:
             y, mo, d = dm.groups()
             return f"{y}-{int(mo):02d}-{int(d):02d}"
+        print(f"    [출판일 실패] {isbn}: 상세 페이지 HTTP {pr.status_code}, "
+              f"길이 {len(pr.text)} (차단됐을 수 있음)")
     except Exception as e:
         print(f"    [출판일 오류] {isbn}: {e}")
     return None
@@ -158,7 +201,7 @@ def main():
     found = crawl_kyobo_isbns()
     print(f"[발견] 교보 수집: {len(found)}개")
 
-    candidates = sorted(found - known)
+    candidates = sorted(set(found) - known)
     if not candidates:
         print("[발견] 새 후보 없음. (모두 이미 등록됨)")
         return
@@ -168,7 +211,9 @@ def main():
     to_add, too_old, no_date = [], 0, 0
     for isbn in candidates:
         pkey = f"_disc_pubdate_{isbn}"
-        pub = cache.get(pkey)
+        pub = cache.get(pkey) or found.get(isbn)
+        if pub and not cache.get(pkey):
+            cache[pkey] = pub
         if pub is None:                       # 캐시에 없으면 조회 후 저장(성공시에만)
             pub = kyobo_pubdate(isbn, cache)
             if pub:
@@ -189,6 +234,9 @@ def main():
           f"오래돼 제외 {too_old}개 / 출판일미상 {no_date}개")
     for isbn, pub in sorted(to_add, key=lambda x: x[1], reverse=True):
         print(f"  + {isbn}  {pub}")
+    if no_date:
+        print(f"[경고] 출판일을 못 읽어 건너뛴 이지스 책이 {no_date}개 있습니다. "
+              "isbns.txt에 직접 추가가 필요할 수 있어요.")
 
     if args.dry_run:
         print("\n[dry-run] 파일 변경 안 함.")
